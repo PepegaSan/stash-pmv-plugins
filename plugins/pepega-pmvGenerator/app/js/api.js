@@ -2,6 +2,8 @@
 
 import { t, locale } from "./i18n.js";
 import { LARGE_SCENES, LARGE_IMAGES, largeNow } from "./scale.js";
+import { hideQuery, isHiddenRoot, holdsHidden } from "./hidden.js";
+import { caps } from "./caps.js";
 
 // Requests of the page you're on stop when you leave it (a long query for a page nobody looks at any more
 // only keeps Stash busy): routeSignal() is the signal of the current page, abortRoute() ends it (main.js, on navigating).
@@ -43,12 +45,18 @@ function heavyDone() {
   else heavyRun--;
 }
 
-// opts.signal: an AbortSignal that cancels the request; opts.heavy: goes through the queue above
+// opts.signal: an AbortSignal that cancels the request; opts.heavy: goes through the queue above;
+// opts.raw: nothing is left out (the folder counting needs the hidden folders too – see hidden.js)
 export async function gql(query, variables, opts) {
+  if (!(opts && opts.raw)) {
+    const h = hideQuery(query, variables);
+    query = h.query;
+    variables = h.variables;
+  }
   if (opts && opts.heavy) {
     await heavySlot(opts.signal);
     try {
-      return await gql(query, variables, { signal: opts.signal });
+      return await gql(query, variables, { signal: opts.signal, raw: true });
     } finally {
       heavyDone();
     }
@@ -63,20 +71,7 @@ export async function gql(query, variables, opts) {
   if (!res.ok) throw new Error(t("Stash answers with {status}", { status: res.status }));
   const json = await res.json();
   if (json.errors && json.errors.length) throw new Error(json.errors.map((e) => e.message).join("; "));
-  const data = json.data;
-  if (data && /sceneMarker(Create|Update|Destroy)/i.test(query)) {
-    const input = (variables && (variables.input || variables.i)) || {};
-    window.dispatchEvent(
-      new CustomEvent("kb:scene-markers-changed", {
-        detail: {
-          sceneId: input.scene_id != null ? input.scene_id : null,
-          marker: data.sceneMarkerCreate || data.sceneMarkerUpdate || null,
-        },
-      })
-    );
-  }
-
-  return data;
+  return json.data;
 }
 
 // ---------- Fragments ----------
@@ -146,8 +141,9 @@ export async function countItems(kind, filter) {
 const PERF_CARD = "id disambiguation gender birthdate death_date country favorite scene_count";
 
 export async function getScene(id) {
+  const cp = await caps(); // Stash 0.32: the production date
   // performers a second time: GraphQL merges the selections – only the player needs the details for the hover cards
-  const d = await gql(`query($id: ID!) { findScene(id: $id) { ${F_SCENE} performers { ${PERF_CARD} } scene_markers { id title seconds end_seconds stream preview screenshot primary_tag { id name } tags { id name } } sceneStreams { url mime_type label } captions { language_code caption_type } paths { caption } } }`, { id });
+  const d = await gql(`query($id: ID!) { findScene(id: $id) { ${F_SCENE}${cp.v32 ? " production_date" : ""} performers { ${PERF_CARD} } files { fingerprints { type } } scene_markers { id title seconds end_seconds stream preview screenshot primary_tag { id name } tags { id name } } sceneStreams { url mime_type label } captions { language_code caption_type } paths { caption } } }`, { id });
   return d.findScene;
 }
 export async function getImage(id) {
@@ -186,7 +182,7 @@ export const F_PERFORMER = `id name disambiguation alias_list gender birthdate d
   tags { id name }`;
 
 export async function findPerformers({ q, page = 1, perPage = 60, sort = "name", dir, filter, ids } = {}) {
-  const d = await gql(`query($f: FindFilterType, $p: PerformerFilterType, $ids: [ID!]) { findPerformers(filter: $f, performer_filter: $p, ids: $ids) { count performers { id name disambiguation gender favorite rating100 scene_count image_count o_counter image_path birthdate country } } }`, {
+  const d = await gql(`query($f: FindFilterType, $p: PerformerFilterType, $ids: [ID!]) { findPerformers(filter: $f, performer_filter: $p, ids: $ids) { count performers { id name disambiguation gender favorite rating100 scene_count image_count o_counter image_path birthdate country ethnicity hair_color eye_color height_cm tags { id name } } } }`, {
     f: { q: q || undefined, page, per_page: perPage, sort, direction: dir || (sort === "name" ? "ASC" : "DESC") },
     p: filter || {},
     ids: ids || null,
@@ -268,7 +264,7 @@ async function folderData(opts) {
     if (cached && cached.v === 1 && cached.key === key) return cached;
   } catch (e) { /* no stats or no stored tree – count below */ }
   if (largeNow()) {
-    const f = await gql(`query { findFolders(filter: { per_page: -1 }) { folders { id path basename parent_folder { id } } } }`, undefined, { signal: opts && opts.signal, heavy: true });
+    const f = await gql(`query { findFolders(filter: { per_page: -1 }) { folders { id path basename parent_folder { id } } } }`, undefined, { signal: opts && opts.signal, heavy: true, raw: true });
     const data = { v: 1, unc: true, key, folders: f.findFolders.folders.map((x) => [x.id, x.path, x.basename || x.path, x.parent_folder ? x.parent_folder.id : null]), counts: {} };
     if (key) {
       try {
@@ -281,7 +277,7 @@ async function folderData(opts) {
     findFolders(filter: { per_page: -1 }) { folders { id path basename parent_folder { id } } }
     findScenes(filter: { per_page: -1 }) { scenes { files { parent_folder { id } } } }
     findImages(filter: { per_page: -1 }) { images { visual_files { ... on ImageFile { parent_folder { id } } ... on VideoFile { parent_folder { id } } } } }
-  }`, undefined, { signal: opts && opts.signal, heavy: true });
+  }`, undefined, { signal: opts && opts.signal, heavy: true, raw: true });
   const counts = {}; // folder id → [videos, images]
   const add = (file, i) => {
     const id = file && file.parent_folder && file.parent_folder.id;
@@ -362,13 +358,14 @@ export function loadFolders(force, opts = {}) {
       n.tvid = n.vid;
       n.kids.forEach((k) => {
         total(k);
+        if (isHiddenRoot(k)) return; // (what's in a hidden folder isn't counted for the folders above it)
         n.timg += k.timg;
         n.tvid += k.tvid;
       });
     };
     let roots = [...nodes.values()].filter((n) => !n.parent || !nodes.has(n.parent));
     roots.forEach(total);
-    const keep = (list) => (data.unc ? list : list.filter((n) => n.timg + n.tvid > 0)); // (uncounted: every folder stays)
+    const keep = (list) => (data.unc ? list : list.filter((n) => n.timg + n.tvid > 0 || holdsHidden(n))); // (uncounted: every folder stays)
     roots = keep(roots);
     // Skip empty intermediate levels like a bare drive root
     while (roots.length === 1 && !roots[0].img && !roots[0].vid && keep(roots[0].kids).length === 1) roots = keep(roots[0].kids);
@@ -393,6 +390,17 @@ export async function folderIdForPath(path) {
   const d = await gql(`query($p: String!) { findFolders(folder_filter: { path: { value: $p, modifier: EQUALS } }, filter: { per_page: 1 }) { folders { id } } }`, { p: path });
   return d.findFolders.folders[0] ? d.findFolders.folders[0].id : null;
 }
+
+// (the numbers of the folders above a hidden one change)
+window.addEventListener("stash:hidden-changed", () => {
+  folderCache = null;
+  levelCounts.clear();
+  videoCounts.clear();
+});
+window.addEventListener("stash:hidden-opened", () => {
+  levelCounts.clear();
+  videoCounts.clear();
+});
 
 // After deleting, scanning, cleaning …: recount folders and refresh all displays (navigation, counts)
 export function libraryChanged() {
@@ -533,3 +541,7 @@ async function writePluginConfig(id, patch) {
   cfgSeen.set(id, Object.keys(next).length > 0);
   return next;
 }
+
+// A path filter for ONE file name. Stash's INCLUDES matches ANY word of the value ("Clip 2 - Kiss.mp4" finds every path that
+// has "Clip", "2", "-" or "Kiss" in it), so the file just made was often not among the first hits. A regex on the end of the path finds it.
+export const pathNameFilter = (name) => ({ value: "(?i)(^|[\\\\/])" + String(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", modifier: "MATCHES_REGEX" });

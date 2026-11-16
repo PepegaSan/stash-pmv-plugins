@@ -1,3 +1,33 @@
+# PMV Generator Pepega — 2.39.14-pepega.1
+
+Based on official PMV Generator **2.39.14**, commit `0a0541ff80207602e623b1470ef92d069ffeaeeb` (checked 2026-11-16).
+Installs alongside the original as `pepega-pmvGenerator`. Existing Pepega template-motion tracking and beat-aligned looping are preserved.
+
+## Änderungen dieser Testversion
+
+- Bewegungsanalyse direkt an den geladenen Clips, wie in der Windows-Standalone. Keine zusätzliche Analyse von Stash-Vorschauvideos. Ein separater Bewegungscache hält die Messwerte vom Original-Plugin getrennt.
+- Bei zu wenigen Bildern für die Beat-Erkennung wird einmal mit normalem Tempo statt doppelter Geschwindigkeit gemessen. Auflösungsgrenze und maximale Tempoänderung bleiben wie im Original.
+- Beendete oder abgebrochene Messungen geben ihre Videocallbacks frei; langsame Analyse erzeugt keinen unbegrenzten Rückstau.
+- Gleichzeitige Vorbereitungen reservieren ihre Szenen nacheinander. Die Auswahl nach Hoch-/Querformat verbraucht den gewählten Eintrag der Zufallsreihenfolge.
+- Explizite Szenenlisten werden auf dem Client gemischt und seitenweise angefragt. Die Datenbank-Reihenfolge von Stash überschreibt die gemischte Reihenfolge nicht mehr.
+- Presets werden unter der Pepega-Plugin-ID gespeichert; der Moment-Dialog funktioniert auch im Vollbild.
+
+## Lokal bauen und testen
+
+```powershell
+python tools/build.py --plugin pepega-pmvGenerator --repo PepegaSan/stash-pmv-plugins
+node --test tests/pepega-pmv.test.mjs
+python tests/pepega-pmv-browser.py
+```
+
+Der Browser-Test benötigt Python mit Playwright, Pillow und installiertem Edge sowie ffmpeg im PATH. Er erzeugt ausschließlich künstliche Testmedien und verwendet eine lokale Stash-Testantwort, keine echte Bibliothek.
+Das Paket liegt in `dist/pepega-pmv-test/pepega-pmvGenerator.zip`. Zum manuellen Installieren den Inhalt nach `<Stash-Konfiguration>/plugins/pepega-pmvGenerator` entpacken, Plugins neu laden und die Pepega-Seite mit Strg+F5 öffnen.
+Die Daten bleiben bei Stash; Netzwerk- und Decoderleistung können sich weiterhin von der lokalen Standalone unterscheiden. Videos über 2560 × 1440 Bildpunkte erhalten wie im Original keine direkte Rhythmusmessung.
+
+Die gemeinsamen Module dieser Variante sind über `upstream.json` an den neuen Stand gebunden. `tools/build.py` übernimmt deshalb keine älteren UI-Module hinein. Beim nächsten Upstream-Update die Pepega-Änderungen per Dreiwegevergleich übernehmen. Das allgemeine Merge-Skript überspringt die gebundene PMV-Variante, damit UI-Updates diese Änderungen erhalten.
+
+---
+
 # PMV Generator
 
 Pick a song – on every beat it cuts to a clip from your Stash library: split-screen layouts like real PMVs, effects on cuts, beats and drops, beat-synced speed ramps and clip audio. It runs live in the browser and can record the result as a video and save it back to Stash as a scene. It can also analyze an existing PMV and rebuild it with your own clips.
@@ -36,6 +66,7 @@ Open it with the **PMV** button in the Stash navbar, from **Watch → PMV Genera
 3. **Style** – at the top the **mood** (*PMV classic*, *Maximal*, *Hypno*, *Clean* set cutting, layouts and effects in one go), below five sections – all open; click a section's header to collapse it, or use **Collapse all**:
    - **Reveal opening** (off by default; songs of known length, not with templates): the first clip sits in the middle of the picture as a cut-out window in its own shape (a portrait clip stands upright) – rounded corners, black all around, a soft glow that breathes with the beat – and slowly grows – one single clip, no cuts until the drop; at the first drop (else after 32 beats) it opens up into the layouts you chose – with the drop's flash and effects.
    - **Scrolling sides** (off by default; needs the 3-way layouts): in a 3-way layout the middle clip stays for four bars while the clips at the sides scroll – out at the top and in from the bottom, or the other way round (chosen per phase), like swiping through a feed. Not on drops and not in the loudest parts.
+   - **Pictures** (Style → Pictures, both off by default; needs images in Stash): still images from your library on top of the clips, in a tempo of their own. **Image flash** covers the clips for a moment – one picture or a burst, 1, 2, 4 or 8 per beat (or following the song: calm parts 1, loud parts 4), how often and how long a burst lasts are set. **Image overlay** lays a see-through picture over the playing clips for a few beats (opacity, length and how often are set). Both can use their own tags and performers (none picked = all images) – or the ones of the clips (a button copies them to edit them); the overlay can have images of its own. Shape and fit of the pictures can be set or copied from the clips; when following the song, the slowest/fastest speed is set and “More in loud parts” gives longer bursts and more flashes. The pictures are fetched in batches and shrunk to 1600 px, so they stay light. Only tested against a mock Stash.
    - **Funscript** (Funscript section; off by default): a funscript built from the song – beats become strokes, energy decides how fast and how big – played on The Handy together with the show (needs the connection key from Stash UI → Settings → Interactive; your own song files, not Plex or a live app). Pace, stroke size, where on the stroke, sharp or smooth, gentle calm parts, accents, top speed. “Save funscript” on the end card downloads it.
    - **Cutting**: **Bars and phrases** finds the “one” of each bar and where a 4-bar phrase starts (a song with a pickup or a short intro breaks “every 4th beat”): cuts sit on the bar grid (every beat, beats 1 and 3, or the “one”), split screens change at the start of a phrase. Not for live music, templates or very long files · automatic by energy (calm every 4 beats, medium every 2, loud every beat) or fixed · **Layouts** (split screens like in real PMVs): fullscreen, kaleidoscope, 2-way, **3-way mirrored** (the same clip mirrored left and right, a different one in the middle), 3-way, 4-way. Calm parts stay fullscreen, loud parts switch between the 3-way layouts, drops jump straight into many fields; narrow fields prefer portrait clips · **Fields in 2-/3-way layouts**: side by side or stacked.
    - **Pace** (for Automatic cuts): *Slow* (calm every 8 beats · medium every 4 · loud every 2), *Normal* (4 · 2 · 1) or *Fast* (2 · 1 · 1) – is the PMV slow or fast paced.
@@ -46,6 +77,7 @@ Open it with the **PMV** button in the Stash navbar, from **Watch → PMV Genera
    - **Shortest clip / Longest clip** (Cutting → Timing, in beats, off by default): a clip stays on screen at least / at most that many beats before its field changes – no more clips that come and go on the very next beat. The shortest also holds back layout changes (also after a drop); the longest cuts a field whose clip has been on that long, whatever the pace says.
    - **New clips without stopping the music**: the shuffle button in the bar (or **R**) throws away the clips that are ready, starts the supply over with a fresh random order and – as soon as the first new clips are ready – changes every field at once; the song, the beats and the effects go on. With several songs or Plex, **New clips for every song** (Clip order) does that when the next song starts.
    - **Several songs**: **Again for every song** (Output → Title cards) shows intro and outro for each song (the outro when a song plays to its end; the clip count in it is per song), and **One video per song** (Output → Recording) cuts the recording into one video per song – the end card lists them, each one to download or save to Stash on its own.
+   - **Change the moment** (**M**, or the pencil in the bar): the show pauses and each clip of a scene on screen gets a slider and step buttons to take it from another moment of its scene; *Pin this moment* keeps it – clips of that scene then often start there.
    - **Marker clips** stay inside their marker when it has an end (they loop there instead of playing on into the rest of the scene). The clip info (**I**) shows each clip's tags and – with tag stages – its stage, so you can see what the stages really picked. “Follow the scenes' timeline” is hidden for Markers and Images (it has no effect there). Tag stages need your own song (a known length): with Plex, a live app or a PMV template the tags of all stages count together instead (and a message says so) – before, no tag filter applied at all there.
    - **Divider width** (Picture & frame → Seams and edges, 1–8 px at 1280 wide, 2 px by default): how thick the lines between the fields of a split screen are; it scales with the picture size. Not used with soft seams.
    - **Soft seams** (Look → *Soften the seams*, off by default): in a split screen the line between two fields is no longer sharp – it is smeared softly (nothing overlaps, each clip stays in its own field). *Softness* sets how wide the soft band is (a narrow band, at most 8 % of the narrowest field). Only a narrow band across each seam is touched, so it costs hardly anything.

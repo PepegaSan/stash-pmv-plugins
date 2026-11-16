@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/anonym88312/stash-pmv-plugins",
+  "commit": "0a0541ff80207602e623b1470ef92d069ffeaeeb",
+  "version": "2.39.14",
+  "forkVersion": "2.39.14-pepega.1",
+  "checkedOn": "2026-11-16",
+  "sharedModules": "Pinned to this upstream snapshot; do not overwrite from an older Stash UI."
+}

@@ -281,11 +281,13 @@ def main():
 
     pepega_ui = os.path.join(PLUGINS, "pepega-stashui")
     pepega_pmv = os.path.join(PLUGINS, "pepega-pmvGenerator")
+    pinned_pmv = os.path.isfile(os.path.join(pepega_pmv, "upstream.json"))
     bui = os.path.join(ROOT, ".merge_backup_pepega_stashui")
     bpmv = os.path.join(ROOT, ".merge_backup_pepega_pmv")
 
     backup_files(pepega_ui, PEPEGA_STASHUI_KEEP, bui)
-    backup_files(pepega_pmv, PEPEGA_PMV_KEEP, bpmv)
+    if not pinned_pmv:
+        backup_files(pepega_pmv, PEPEGA_PMV_KEEP, bpmv)
 
     skip = set(PEPEGA_STASHUI_KEEP)
     merge_tree("plugins/stashui", pepega_ui, skip)
@@ -295,19 +297,24 @@ def main():
     patch_pepega_main(os.path.join(pepega_ui, "app/js/main.js"))
     patch_pepega_railcfg(os.path.join(pepega_ui, "app/js/railcfg.js"))
 
-    skip_pmv = set(PEPEGA_PMV_KEEP)
-    merge_tree("plugins/pmvGenerator", pepega_pmv, skip_pmv)
-    restore_files(pepega_pmv, PEPEGA_PMV_KEEP, bpmv)
-    patch_pepega_redgifs(os.path.join(pepega_pmv, "app/js/redgifs.js"))
+    if not pinned_pmv:
+        skip_pmv = set(PEPEGA_PMV_KEEP)
+        merge_tree("plugins/pmvGenerator", pepega_pmv, skip_pmv)
+        restore_files(pepega_pmv, PEPEGA_PMV_KEEP, bpmv)
+        patch_pepega_redgifs(os.path.join(pepega_pmv, "app/js/redgifs.js"))
 
     yml = os.path.join(pepega_pmv, "pepega-pmvGenerator.yml")
-    if os.path.isfile(yml):
+    if not pinned_pmv and os.path.isfile(yml):
         write_pepega_yml(yml, pmv_v)
 
     shutil.rmtree(bui, ignore_errors=True)
-    shutil.rmtree(bpmv, ignore_errors=True)
+    if not pinned_pmv:
+        shutil.rmtree(bpmv, ignore_errors=True)
     print(f"pepega-stashui merged from upstream stashui {stashui_v}")
-    print(f"pepega-pmvGenerator merged from upstream pmvGenerator {pmv_v}")
+    if pinned_pmv:
+        print("pepega-pmvGenerator kept: pinned fork; update its core with a three-way merge")
+    else:
+        print(f"pepega-pmvGenerator merged from upstream pmvGenerator {pmv_v}")
 
 
 if __name__ == "__main__":

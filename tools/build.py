@@ -6,6 +6,8 @@
    tag picker, image analysis) – they're copied from plugins/pepega-stashui into plugins/pepega-pmvGenerator
    (edit them in pepega-stashui, then run this script). The generator itself (pmvgen.js, beats.js, …)
    lives only in plugins/pepega-pmvGenerator; its beats.js is also copied to plugins/mediaStorm/web.
+   A pinned PMV snapshot (upstream.json) keeps its own shared modules and RedGifs backend.
+   --plugin pepega-pmvGenerator packages just that variant without syncing other plugins.
    Media Storm's rgbackend.py (RedGifs) is copied to plugins/pepega-pmvGenerator.
 2. Stamp: every app page (Stash UI, PMV Generator, RedTok) gets an import map with version stamps,
    so browsers never mix cached old modules with new ones.
@@ -78,7 +80,10 @@ def sync():
     """Shared UI files: Pepega test UI is the source; originals stay in sync without fork-only files."""
     for rel in SHARED:
         blob = read(os.path.join(UI, rel))
-        write(os.path.join(GEN, rel), blob)
+        # PMV Pepega can track a newer upstream than Stash UI. Its pinned shared
+        # modules must not be downgraded by an unrelated UI build.
+        if not os.path.isfile(os.path.join(GEN, "upstream.json")):
+            write(os.path.join(GEN, rel), blob)
         if os.path.isfile(os.path.join(UI_ORIG, rel)):
             write(os.path.join(UI_ORIG, rel), blob)
         if os.path.isfile(os.path.join(GEN_ORIG, rel)):
@@ -86,7 +91,8 @@ def sync():
     write(os.path.join(STORM, "web", "beats.js"), read(os.path.join(GEN, "app", "js", "beats.js")))
     # RedGifs backend: Media Storm's is the source, the PMV Generator uses the same one
     rg = read(os.path.join(STORM, "rgbackend.py")).replace('"""Media Storm – backend for RedGifs', '"""RedGifs backend (copied from Media Storm by tools/build.py)', 1)
-    write(os.path.join(GEN, "rgbackend.py"), rg)
+    if not os.path.isfile(os.path.join(GEN, "upstream.json")):
+        write(os.path.join(GEN, "rgbackend.py"), rg)
     if os.path.isfile(os.path.join(GEN_ORIG, "rgbackend.py")):
         write(os.path.join(GEN_ORIG, "rgbackend.py"), rg)
 
@@ -131,10 +137,12 @@ def last_change(path):
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000")
 
 
-def package(out, repo_url):
+def package(out, repo_url, only=None):
     os.makedirs(out, exist_ok=True)
     entries = []
     for pid in sorted(os.listdir(PLUGINS)):
+        if only is not None and pid not in only:
+            continue
         src = os.path.join(PLUGINS, pid)
         yml_path = os.path.join(src, pid + ".yml")
         if not os.path.isfile(yml_path):
@@ -200,10 +208,22 @@ code{{padding:2px 6px;border-radius:4px;background:#f3dbe6}}li{{margin:8px 0}}</
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out", default=os.path.join(ROOT, "dist"))
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--plugin", choices=["pepega-pmvGenerator"], help="build only PMV Pepega, without syncing other plugins")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="owner/name, used for the plugins' project link")
     ap.add_argument("--sync-only", action="store_true", help="only sync shared files and stamp versions")
     a = ap.parse_args()
+    a.out = a.out or (os.path.join(ROOT, "dist", "pepega-pmv-test") if a.plugin else os.path.join(ROOT, "dist"))
+    if a.plugin:
+        stamp(os.path.join(GEN, "app"), version_of(GEN))
+        if a.sync_only:
+            print("stamped PMV Pepega")
+            return
+        repo_url = f"https://github.com/{a.repo}" if a.repo else ""
+        entries = package(a.out, repo_url, only={a.plugin})
+        landing(a.out, entries, repo_url)
+        print("written to", a.out)
+        return
     sync()
     stamp(os.path.join(UI, "app"), version_of(UI))
     stamp(os.path.join(GEN, "app"), version_of(GEN))

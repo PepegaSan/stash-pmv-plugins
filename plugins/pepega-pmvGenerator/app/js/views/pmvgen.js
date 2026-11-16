@@ -5,6 +5,7 @@
 
 import { esc, icon, toast, errorToast, fmtDuration, fmtBytes, fmtNum, store, promptDialog, confirmDialog } from "../ui.js";
 import * as rg from "../redgifs.js";
+import { captureFrames as captureClipFrames, enoughMotionFrames } from "../motion-capture.js";
 import { gql, favoriteTagId, countItems, pluginConfig, setPluginConfig } from "../api.js";
 import { analyzeBars } from "../bars.js";
 import { buildFunscript, FS_DEFAULTS } from "../funscriptgen.js";
@@ -58,7 +59,7 @@ const DEFAULTS = {
   shape: "all", // clip shape: all | portrait | landscape
   layoutShape: {}, // clip shape per layout (layout id → all | portrait | landscape), missing = all
   bestSpots: true, // best moments instead of random
-  paceMatch: false, // clip speed follows the music: fast music gets clips with fast motion (scene previews give a speed map)
+  paceMatch: false, // clip speed follows the music: fast music gets clips with fast motion (direct clip measurements build a speed map)
   beatSync: false, // motion on the beat: each clip's rhythm is measured while preparing and lined up with the beat (experimental)
   cleanCuts: true, // a clip's start has no scene change in the first seconds (it would cut by itself)
   smartCrop: true, // crop follows what matters
@@ -73,6 +74,33 @@ const DEFAULTS = {
   // Effects: a calm start – zoom-in entry, flash, zoom pulse and RGB split; the rest is opt-in
   fx: { flash: true, zoom: true, shake: false, glitch: false, stutter: false, hue: false, rgb: true, echo: false, tunnel: false, invert: false, whip: false, zoomin: true, speed: false, voice: true, vhs: false, strobe: false, text: false, kenburns: true, lines: true },
   words: "",
+  // Pictures: still images from the library that flash between the clips or lie over them
+  picTags: [], // which images (none = all of them)
+  picXtags: [],
+  picPerfs: [],
+  picFlash: false, // image flash: a picture covers the clips for a moment, in a tempo of its own
+  picFlashRate: "auto", // pictures per beat: auto (follows the song) | 1 | 2 | 4 | 8
+  picFlashMode: "both", // one picture | a burst of pictures | both
+  picFlashLen: 2, // a burst lasts this many beats
+  picFlashPct: 20, // share of beats that start a flash
+  picOverlay: false, // image overlay: a picture lies over the playing clips, see-through
+  picOverlayAmt: 35, // how solid it is (%)
+  picOverlayLen: 4, // for this many beats
+  picOverlayPct: 30, // share of bars that get an overlay
+  picSame: false, // the images are picked with the tags and performers of the clips
+  picShape: "all", // shape of the images: all | portrait | landscape
+  picShapeSame: false, // ... the same as the clip shape
+  picFit: "auto", // how a picture fills the frame: auto | contain (whole) | cover (fill)
+  picFitSame: false, // ... the same as the clips
+  picRateMin: 1, // "follow the song": slowest and fastest (pictures per beat)
+  picRateMax: 4,
+  picFlashLoud: false, // louder parts: longer bursts, more flashes
+  picFlashLenMax: 6, // burst length (beats) in the loudest parts
+  picFlashPctMax: 60, // how often (%) in the loudest parts
+  picOverSame: true, // the overlay takes its pictures from the same images as the flash
+  picOverTags: [],
+  picOverXtags: [],
+  picOverPerfs: [],
   look: "none", // color look: none | warm | pink | cold | bw | noir | vivid | custom
   lookAmt: 100, // strength of the look (%)
   lookColor: "#ff4d94", // the tint of the "custom" look
@@ -179,6 +207,7 @@ const CUTS = [
 const SECTIONS = [
   ["cut", "Cutting", "When to cut and which split screens"],
   ["fx", "Effects", "What happens on cuts, beats and drops"],
+  ["pics", "Pictures", "Images that flash between the clips or lie over them"],
   ["look", "Color & look", "Color mood, brightness and film effects"],
   ["frame", "Picture & frame", "Format, fit, seams and edges"],
   ["sound", "Sound", "Song and clip volume"],
@@ -221,6 +250,7 @@ export function render(main) {
   if (!Array.isArray(S.folders)) S.folders = [];
   if (!Array.isArray(S.xfolders)) S.xfolders = [];
   if (!Array.isArray(S.rgPicks)) S.rgPicks = [];
+  for (const k of ["picTags", "picXtags", "picPerfs", "picOverTags", "picOverXtags", "picOverPerfs"]) if (!Array.isArray(S[k])) S[k] = [];
   const save = () => store.set("pmvgen", S);
   let song = null; // beat detection result + name
   let run = null; // running generator
@@ -386,7 +416,7 @@ export function render(main) {
         <span class="kb-lab-t">Clip selection <small>– which part of a scene is taken</small></span>
         <div class="kb-pmvg-opts">
           ${sw("bestSpots", "Best moments instead of random", "Looks at several spots per scene (motion, skin, your markers) and takes the best one")}
-          ${sw("paceMatch", "Clip speed follows the music (experimental)", "Fast, busy music gets clips with fast motion, calm music slow ones. Finds the fast and calm spots of each scene in Stash's scene previews (Tasks → Generate → Previews) – without them it measures the spot it takes")}
+          ${sw("paceMatch", "Clip speed follows the music (experimental)", "Fast, busy music gets clips with fast motion, calm music slow ones. Measures motion in the actual clips while preparing them and remembers it for later shows")}
           ${sw("beatSync", "Motion on the beat (experimental)", "Measures the rhythm of the motion in each clip and lines it up with the beat – a clip comes in on a turn of the motion and plays up to 12 % faster or slower. Clips take about 1 s longer to prepare; works best with steady, repeating motion, a still camera and clips that stay on for a few beats")}
           ${sw("cleanCuts", "Clean cuts", "With best moments: a clip starts where its scene runs on for the next few seconds – no hidden cut inside the clip that jumps to another scene by itself")}
           ${sw("smartCrop", "Smart crop", "The crop follows what matters in the clip instead of sticking to the center")}
@@ -488,6 +518,67 @@ export function render(main) {
                 <div class="kb-pmvg-opts">${keys.map(fxSw).join("")}</div>
                 ${keys.includes("text") ? `<input class="kb-field kb-pmvg-words" data-words placeholder="Words for “Text”, comma separated – e.g. DROP, MORE, YES" value="${esc(S.words)}">` : ""}
               </div>`).join("")}
+          </div>
+        </div>
+
+        <div class="kb-pmvg-sec" data-sec="pics">
+          ${secHead("pics")}
+          <div class="kb-pmvg-pane" id="pmvg-pane-pics" data-pane="pics">
+            <p class="kb-hint">Still images from your library, on top of the clips – in a tempo of their own. Needs images in Stash; the clips can be videos only.</p>
+            <div class="kb-pmvg-opts">${sw("picSame", "Same tags and performers as the clips", "The images are picked with the tags and performers you chose for the clips (What)")}</div>
+            <div data-picwho>
+              <span class="kb-lab-t">Which images <small>– none picked = all of them</small></span>
+              <div class="kb-pmvg-tags" data-pictags></div>
+              <div class="kb-pmvg-perfs" data-picperfs data-perfwrap></div>
+              <button class="kb-btn is-ghost" type="button" data-piccopy title="Puts the tags and performers of the clips into the fields above so that you can change them">Copy the tags and performers of the clips here</button>
+            </div>
+            <div data-picshapewho>
+              <span class="kb-lab-t">Shape of the images</span>
+              <div class="kb-seg" data-seg="picShape"><button type="button" data-v="all">All</button><button type="button" data-v="portrait">Portrait only</button><button type="button" data-v="landscape">Landscape only</button></div>
+            </div>
+            <div class="kb-pmvg-opts">${sw("picShapeSame", "Same shape as the clips", "Uses the clip shape from What")}</div>
+            <div data-picfitwho>
+              <span class="kb-lab-t">How a picture fills the screen</span>
+              <div class="kb-seg" data-seg="picFit"><button type="button" data-v="auto" title="Fills the screen when its shape is close, else the whole picture with a blurred border">Automatic</button><button type="button" data-v="contain" title="The whole picture, with a blurred border">Whole picture</button><button type="button" data-v="cover" title="Fills the screen, the edges get cropped">Fill the screen</button></div>
+            </div>
+            <div class="kb-pmvg-opts">${sw("picFitSame", "Same fit as the clips", "Uses the clip fit from Picture & frame")}</div>
+            <div class="kb-pmvg-group">
+              <div class="kb-pmvg-grouphead"><b>Image flash</b><small>Pictures cover the clips for a moment</small></div>
+              <div class="kb-pmvg-opts">${sw("picFlash", "Image flash", "Pictures flash up on the beat – up to eight per beat")}</div>
+              <div data-flashbox>
+                <span class="kb-lab-t">Speed <small>– pictures per beat</small></span>
+                <div class="kb-seg" data-seg="picFlashRate"><button type="button" data-v="auto" title="Calm parts one per beat, louder parts two, loud parts four">Follow the song</button><button type="button" data-v="1">1</button><button type="button" data-v="2">2</button><button type="button" data-v="4">4</button><button type="button" data-v="8">8</button></div>
+                <div data-ratebox>
+                  <label class="kb-pmvg-range" title="Following the song: the speed in the calm parts"><span>${icon("sliders")}Slowest</span><input type="range" min="1" max="8" step="1" data-r="picRateMin" aria-label="Slowest speed in pictures per beat"><output data-ro="picRateMin" data-unit=" per beat"></output></label>
+                  <label class="kb-pmvg-range" title="Following the song: the speed in the loudest parts"><span>${icon("sliders")}Fastest</span><input type="range" min="1" max="8" step="1" data-r="picRateMax" aria-label="Fastest speed in pictures per beat"><output data-ro="picRateMax" data-unit=" per beat"></output></label>
+                </div>
+                <span class="kb-lab-t">How</span>
+                <div class="kb-seg" data-seg="picFlashMode"><button type="button" data-v="single" title="One picture, as long as one step of the speed above">One picture</button><button type="button" data-v="burst" title="Several pictures in a row, as many as fit in the burst length">A burst</button><button type="button" data-v="both">Both</button></div>
+                <label class="kb-pmvg-range" title="How long a burst of pictures lasts"><span>${icon("sliders")}Burst length</span><input type="range" min="1" max="8" step="1" data-r="picFlashLen" aria-label="Burst length in beats"><output data-ro="picFlashLen" data-unit=" beats"></output></label>
+                <label class="kb-pmvg-range" title="How many of the beats start a flash – the rest of the time only the clips play"><span>${icon("sliders")}How often</span><input type="range" min="5" max="100" step="5" data-r="picFlashPct" aria-label="How often pictures flash"><output data-ro="picFlashPct"></output></label>
+                <div class="kb-pmvg-opts">${sw("picFlashLoud", "More in loud parts", "Longer bursts and more flashes when the song gets loud – the two sliders above are for the calm parts")}</div>
+                <div data-loudbox>
+                  <label class="kb-pmvg-range" title="Burst length in the loudest parts"><span>${icon("sliders")}Burst length, loud</span><input type="range" min="1" max="16" step="1" data-r="picFlashLenMax" aria-label="Burst length in loud parts"><output data-ro="picFlashLenMax" data-unit=" beats"></output></label>
+                  <label class="kb-pmvg-range" title="How many of the beats start a flash in the loudest parts"><span>${icon("sliders")}How often, loud</span><input type="range" min="5" max="100" step="5" data-r="picFlashPctMax" aria-label="How often pictures flash in loud parts"><output data-ro="picFlashPctMax"></output></label>
+                </div>
+              </div>
+            </div>
+            <div class="kb-pmvg-group">
+              <div class="kb-pmvg-grouphead"><b>Image overlay</b><small>A picture lies over the playing clips</small></div>
+              <div class="kb-pmvg-opts">${sw("picOverlay", "Image overlay", "A see-through picture fades in over the clips and out again")}</div>
+              <div data-overlaybox>
+                <label class="kb-pmvg-range" title="How solid the picture is"><span>${icon("sliders")}Opacity</span><input type="range" min="10" max="90" step="5" data-r="picOverlayAmt" aria-label="Opacity of the overlay"><output data-ro="picOverlayAmt"></output></label>
+                <label class="kb-pmvg-range" title="How long a picture stays"><span>${icon("sliders")}Length</span><input type="range" min="1" max="16" step="1" data-r="picOverlayLen" aria-label="Length of the overlay in beats"><output data-ro="picOverlayLen" data-unit=" beats"></output></label>
+                <label class="kb-pmvg-range" title="How many of the bars get an overlay"><span>${icon("sliders")}How often</span><input type="range" min="5" max="100" step="5" data-r="picOverlayPct" aria-label="How often there is an overlay"><output data-ro="picOverlayPct"></output></label>
+                <div class="kb-pmvg-opts">${sw("picOverSame", "Same images as the flash", "Off = the overlay has its own tags and performers – e.g. a caption the rest is built around")}</div>
+                <div data-overwho>
+                  <span class="kb-lab-t">Images for the overlay <small>– none picked = all of them</small></span>
+                  <div class="kb-pmvg-tags" data-overtags></div>
+                  <div class="kb-pmvg-perfs" data-overperfs data-perfwrap></div>
+                  <button class="kb-btn is-ghost" type="button" data-overcopy title="Puts the tags and performers of the image flash into the fields above">Copy the ones of the image flash here</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -644,7 +735,7 @@ export function render(main) {
         <h2><span class="kb-pmvg-no">4</span>Go</h2>
         <ul class="kb-pmvg-sum" data-sum></ul>
         <button class="kb-btn is-primary kb-pmvg-start" data-start disabled>${icon("bolt")}Pick a song first</button>
-        <p class="kb-hint">Keys while it runs: Space pause · R new clips · F fullscreen · H hide the bar · I clip info · Esc stop</p>
+        <p class="kb-hint">Keys while it runs: Space pause · R new clips · F fullscreen · H hide the bar · I clip info · M change a clip's moment · Esc stop</p>
         <div class="kb-pmvg-presets">
           <span class="kb-lab-t">My settings</span>
           <div class="kb-pmvg-row">
@@ -718,6 +809,14 @@ export function render(main) {
     paintRgChips();
     // Without clip audio, clip volume and "when" have no effect
     ["[data-clipvol]", "[data-seg=voiceMode]", "[data-voicewhen]"].forEach((q) => $(q).classList.toggle("is-dim", !S.fx.voice));
+    $("[data-flashbox]").classList.toggle("is-dim", !S.picFlash);
+    $("[data-overlaybox]").classList.toggle("is-dim", !S.picOverlay);
+    $("[data-picwho]").hidden = !!S.picSame;
+    $("[data-picshapewho]").hidden = !!S.picShapeSame;
+    $("[data-picfitwho]").hidden = !!S.picFitSame;
+    $("[data-ratebox]").hidden = S.picFlashRate !== "auto";
+    $("[data-loudbox]").hidden = !S.picFlashLoud;
+    $("[data-overwho]").hidden = !!S.picOverSame;
     $("[data-voicehint]").textContent = !S.fx.voice
       ? "Clip audio is off – only the song can be heard."
       : S.voiceMode === "always"
@@ -734,6 +833,7 @@ export function render(main) {
     const tabSum = {
       cut: `${CUTS.find(([v]) => v === S.cut)[1]} · ${lays} ${lays === 1 ? "layout" : "layouts"}`,
       fx: `${fxOn} on`,
+      pics: [S.picFlash && "flash", S.picOverlay && "overlay"].filter(Boolean).join(" · ") || "off",
       look: look,
       frame: `${S.format === "window" ? "window shape" : S.format} · ${S.fit === "cover" ? "fill" : "fit"}${S.soft ? " · soft seams" : ""}`,
       sound: `Song ${S.songVol} · Clips ${S.fx.voice ? S.clipVol : "off"}`,
@@ -918,6 +1018,47 @@ export function render(main) {
       updateCount();
     },
   });
+  // Pictures: which images
+  const mountPicTags = () => tagPicker(fresh("[data-pictags]"), {
+    include: S.picTags,
+    exclude: S.picXtags,
+    allowExclude: true,
+    placeholder: "Tags of the images (optional) – right-click excludes",
+    onChange: (inc, exc) => {
+      S.picTags = inc;
+      S.picXtags = exc;
+      save();
+    },
+  });
+  const mountPicPerfs = () => perfPicker(fresh("[data-picperfs]"), {
+    include: S.picPerfs,
+    any: true,
+    placeholder: "Performers in the images (optional)",
+    onChange: (ids) => {
+      S.picPerfs = ids;
+      save();
+    },
+  });
+  const mountOverTags = () => tagPicker(fresh("[data-overtags]"), {
+    include: S.picOverTags,
+    exclude: S.picOverXtags,
+    allowExclude: true,
+    placeholder: "Tags of the overlay images (optional) – right-click excludes",
+    onChange: (inc, exc) => {
+      S.picOverTags = inc;
+      S.picOverXtags = exc;
+      save();
+    },
+  });
+  const mountOverPerfs = () => perfPicker(fresh("[data-overperfs]"), {
+    include: S.picOverPerfs,
+    any: true,
+    placeholder: "Performers in the overlay images (optional)",
+    onChange: (ids) => {
+      S.picOverPerfs = ids;
+      save();
+    },
+  });
   // Tag stages: one tag picker per stage; the last stage is for drops and the finale
   function paintStages() {
     const host = $("[data-stages]");
@@ -965,6 +1106,33 @@ export function render(main) {
   paintStages();
   mountFolders();
   mountPerfs();
+  mountPicTags();
+  mountPicPerfs();
+  mountOverTags();
+  mountOverPerfs();
+  // Copy buttons of the Pictures section
+  main.addEventListener("click", (e) => {
+    if (e.target.closest("[data-piccopy]")) {
+      S.picTags = [...S.tags];
+      S.picXtags = [...S.xtags];
+      S.picPerfs = [...S.perfs];
+      save();
+      mountPicTags();
+      mountPicPerfs();
+      hasPerformers().then((ok) => alive && main.querySelectorAll("[data-perfwrap]").forEach((el) => (el.hidden = !ok)));
+      toast("Copied the tags and performers of the clips");
+    }
+    if (e.target.closest("[data-overcopy]")) {
+      S.picOverTags = [...S.picTags];
+      S.picOverXtags = [...S.picXtags];
+      S.picOverPerfs = [...S.picPerfs];
+      save();
+      mountOverTags();
+      mountOverPerfs();
+      hasPerformers().then((ok) => alive && main.querySelectorAll("[data-perfwrap]").forEach((el) => (el.hidden = !ok)));
+      toast("Copied the ones of the image flash");
+    }
+  });
   hasPerformers().then((ok) => alive && main.querySelectorAll("[data-perfwrap]").forEach((el) => (el.hidden = !ok)));
 
   // ---------- RedGifs: niches, tags and creators as chips, with live suggestions ----------
@@ -1488,9 +1656,9 @@ export function render(main) {
   // they're also there in every browser. Stored as one JSON text so Stash leaves the names alone.
   let presetList = {};
   const presets = () => presetList;
-  const pluginCfg = () => pluginConfig("pmvGenerator");
+  const pluginCfg = () => pluginConfig(BACKEND);
   async function writePresets(all) {
-    await setPluginConfig("pmvGenerator", { presets: JSON.stringify(all) });
+    await setPluginConfig(BACKEND, { presets: JSON.stringify(all) });
     presetList = all;
   }
   async function loadPresets() {
@@ -2277,32 +2445,7 @@ function beatFit(period, bpm) {
 
 // Plays a video (muted, in the pool, at `speed` – the frames keep their own times) for `secs` of it from
 // where it stands and measures every frame → [{ t, a }] in time order (a = analyzeAsync of the frame)
-async function captureFrames(v, secs, speed = 1) {
-  if (!v.requestVideoFrameCallback) return [];
-  const from = v.currentTime;
-  const jobs = [];
-  v.playbackRate = speed;
-  await new Promise((res) => {
-    const stop = setTimeout(res, (secs / speed + 2) * 1000); // (a stalled video mustn't hold up the clip)
-    const onFrame = (now, meta) => {
-      if (meta.mediaTime >= from + secs) {
-        clearTimeout(stop);
-        return res();
-      }
-      const t = meta.mediaTime;
-      jobs.push(analyzeAsync(v, v.videoWidth, v.videoHeight).then((a) => ({ t, a })));
-      v.requestVideoFrameCallback(onFrame);
-    };
-    v.requestVideoFrameCallback(onFrame);
-    v.play().catch(() => {
-      clearTimeout(stop);
-      res();
-    });
-  });
-  v.pause();
-  v.playbackRate = 1;
-  return (await Promise.all(jobs)).filter((x) => x.a && x.a.gray).sort((x, y) => x.t - y.t);
-}
+const captureFrames = (v, secs, speed = 1) => captureClipFrames(v, secs, speed, analyzeAsync);
 
 // Motion per second between neighbouring frames → [{ t, m }]; null on a cut (a scene change mixes two motions)
 function motionCurve(fr) {
@@ -2403,36 +2546,26 @@ async function actionSpeed(fr, w, h) {
 }
 
 // ---------- Clip speed follows the music ----------
-// Stash's scene preview (the hover video) is made of short pieces spread over the whole scene (Settings →
-// Tasks → Generate → previews: segments, segment length, left out at the start and the end). Playing it fast
-// and measuring the motion of each piece gives a speed map of the scene – where it is fast, where calm.
-let previewCfg = null;
-function previewSettings() {
-  previewCfg =
-    previewCfg ||
-    gql(`query { configuration { general { previewSegments previewSegmentDuration previewExcludeStart previewExcludeEnd } } }`)
-      .then((d) => d.configuration.general)
-      .catch(() => ({ previewSegments: 12, previewSegmentDuration: 0.75, previewExcludeStart: "0", previewExcludeEnd: "0" }));
-  return previewCfg;
+// Pinned moments: spots of a scene you chose by hand (Change the moment, key M) – a clip of that scene often starts at one of them
+const pinsOf = (id) => ((store.get("pmvPins", {}) || {})[id] || []).filter((x) => typeof x === "number");
+function setPins(id, list) {
+  const all = store.get("pmvPins", {}) || {};
+  const l = [...new Set(list.map((x) => Math.round(x * 10) / 10))].sort((a, b) => a - b).slice(-12);
+  if (l.length) all[id] = l;
+  else delete all[id];
+  store.set("pmvPins", all);
 }
-// Stash's own rule: "5%" = a share of the video, otherwise seconds
-const excludeOf = (dur, v) => {
-  const s = String(v ?? "0").trim();
-  return s.endsWith("%") && s.length > 1 ? (parseFloat(s) / 100) * dur : parseFloat(s) || 0;
-};
+const fmtAt = (x) => `${Math.floor(x / 60)}:${(x % 60).toFixed(1).padStart(4, "0")}`;
 
 // Speed maps of scenes: id → [{ t, len, speed, m }] – spots of the scene and how fast it moves there (from its
-// preview, or m: measured while a clip was prepared – more exact, and scenes without a preview get a map that way).
-// Whether a scene's preview has been looked through: id → true, false (none) or a Promise while it runs
+// actual clip; m marks a direct measurement).
 const speedMaps = new Map();
-const scanned = new Map();
 function setMap(id, map) {
   speedMaps.delete(id); // (the newest last: when there are too many, the oldest go)
   speedMaps.set(id, map);
   if (speedMaps.size > 5000) {
     const old = speedMaps.keys().next().value;
     speedMaps.delete(old);
-    scanned.delete(old);
   }
 }
 // A spot measured while preparing → into the scene's map; what was known about that spot gives way to it
@@ -2474,15 +2607,14 @@ function speedPct(v) {
 
 // ---------- Speed maps kept between shows ----------
 // In the browser (IndexedDB): the next show knows them at once, and every show gets to know more of the library.
-// Kept per scene with its length (another file → measured anew) and the preview settings (other previews → the
-// preview pieces are looked at again; the spots measured while preparing stay)
+// Kept per scene with its length. Pepega uses a separate cache containing only direct clip measurements.
 const SPEED_V = 2; // the speed measure (maps measured another way don't mix)
 let speedDb;
 function speedStore() {
   if (speedDb === undefined) {
     speedDb = new Promise((res) => {
       try {
-        const rq = indexedDB.open("pmvgen-speed", 1);
+        const rq = indexedDB.open("pmvgen-speed-pepega-direct", 1);
         rq.onupgradeneeded = () => rq.result.createObjectStore("maps");
         rq.onsuccess = () => res(rq.result);
         rq.onerror = rq.onblocked = () => res(null);
@@ -2493,13 +2625,11 @@ function speedStore() {
   }
   return speedDb;
 }
-const previewSig = (c) => [c.previewSegments, c.previewSegmentDuration, c.previewExcludeStart, c.previewExcludeEnd].join("|");
 // The kept maps of these clips (sources), those not known in this visit yet
 async function loadMaps(list) {
   const want = list.filter((x) => x.kind === "video" && !x.rg && x.dur > 0 && !speedMaps.has(x.id));
   const db = want.length ? await speedStore() : null;
   if (!db) return;
-  const sig = previewSig(await previewSettings());
   await new Promise((res) => {
     try {
       const tx = db.transaction("maps");
@@ -2509,11 +2639,9 @@ async function loadMaps(list) {
         rq.onsuccess = () => {
           const e = rq.result;
           if (!e || e.v !== SPEED_V || speedMaps.has(x.id) || !(Math.abs(e.dur - x.dur) < 1.5)) return;
-          const same = e.sig === sig;
-          const map = e.map.filter((p) => p[3] || same).map(([t, len, speed, m]) => ({ t, len, speed, m: !!m }));
+          const map = e.map.filter((p) => p[3]).map(([t, len, speed, m]) => ({ t, len, speed, m: !!m }));
           if (!map.length) return;
           setMap(x.id, map);
-          if (same && e.map.some((p) => !p[3])) scanned.set(x.id, true);
           map.forEach((p) => noteSpeed(p.speed));
         };
       }
@@ -2523,7 +2651,7 @@ async function loadMaps(list) {
     }
   });
 }
-// Keep a scene's map – a moment later (a look through its preview and measurements soon after: one write)
+// Keep a scene's direct measurements together in one delayed write.
 const keepDue = new Map();
 function keepMap(s) {
   if (!keepDue.size) setTimeout(flushMaps, 3000);
@@ -2534,66 +2662,18 @@ async function flushMaps() {
   keepDue.clear();
   const db = await speedStore();
   if (!db) return;
-  const sig = previewSig(await previewSettings());
   const r = (v, k) => Math.round(v * k) / k;
   try {
     const st = db.transaction("maps", "readwrite").objectStore("maps");
     for (const [id, dur] of due) {
       const map = speedMaps.get(id);
-      if (map && map.length) st.put({ v: SPEED_V, dur, sig, map: map.map((p) => [r(p.t, 100), r(p.len, 100), r(p.speed, 10), p.m ? 1 : 0]) }, String(id));
+      if (map && map.length) st.put({ v: SPEED_V, dur, map: map.map((p) => [r(p.t, 100), r(p.len, 100), r(p.speed, 10), p.m ? 1 : 0]) }, String(id));
     }
   } catch (e) {
     /* storage full or closed – the maps just aren't kept */
   }
 }
 
-// The speed map of a scene from its preview → [{ t, len, speed }] (seconds in the scene, motion per second) or null
-// (no preview, or it doesn't fit the settings)
-async function scanPreview(url, dur, pool) {
-  const cfg = await previewSettings();
-  const v = document.createElement("video");
-  v.muted = true;
-  v.playsInline = true;
-  v.preload = "auto";
-  pool.appendChild(v);
-  try {
-    v.src = url;
-    await withTimeout(once(v, "loadedmetadata"), 8000);
-    const pd = v.duration;
-    if (!(pd > 1) || !(dur > 0)) return null;
-    const fr = await captureFrames(v, pd - 0.05, 4);
-    if (fr.length < 20) return null;
-    // Pieces: a scene shorter than all pieces together has a preview of the whole scene (Stash then
-    // takes it in one go) – 1-second steps; otherwise the pieces Stash cut, mapped back to the scene
-    let pieces;
-    if (pd >= dur * 0.9) {
-      pieces = Array.from({ length: Math.floor(pd) }, (_, i) => ({ p0: i, p1: i + 1, t: i * (dur / pd) }));
-    } else {
-      const segLen = Math.max(0.75, +cfg.previewSegmentDuration || 0.75);
-      let n = Math.max(1, +cfg.previewSegments || 12);
-      if (Math.abs(pd / n - segLen) > 0.25 * segLen) n = Math.max(1, Math.round(pd / segLen)); // (made with other settings)
-      const len = pd / n;
-      const ex0 = excludeOf(dur, cfg.previewExcludeStart);
-      const ex1 = excludeOf(dur, cfg.previewExcludeEnd);
-      const [offset, span] = dur > ex0 + ex1 ? [ex0, dur - ex0 - ex1] : [0, dur];
-      pieces = Array.from({ length: n }, (_, i) => ({ p0: i * len, p1: (i + 1) * len, t: offset + (i * span) / n }));
-    }
-    const out = [];
-    for (const pc of pieces) {
-      // The frames well inside the piece (its edges are cuts to the next piece)
-      const inner = fr.filter((f) => f.t > pc.p0 + 0.06 && f.t < pc.p1 - 0.06);
-      const speed = await actionSpeed(inner, v.videoWidth, v.videoHeight);
-      if (speed != null) out.push({ t: pc.t, len: pc.p1 - pc.p0, speed });
-    }
-    return out.length >= Math.min(3, pieces.length) ? out : null;
-  } catch (e) {
-    return null; // no preview generated (404) or not playable
-  } finally {
-    v.removeAttribute("src");
-    v.load();
-    v.remove();
-  }
-}
 
 // How much is going on in a scene, from its funscript: the stroke speed in 2-second steps
 // → heat(t) = 0–1 for the few seconds from t on (300 units per second and more = 1), or null without a funscript
@@ -2833,13 +2913,13 @@ class Generator {
     this.sp = Array.from({ length: this.nStages }, () => ({ sources: [], srcIdx: 0, page: { scene: 1, image: 1, marker: 1 }, seed: Math.floor(Math.random() * 1e8), fetching: null, dead: false }));
     this.ready = [];
     this.preparing = 0;
+    this.sourceQueue = Promise.resolve(); // reserve each source before another preparation picks
     this.prepKeys = []; // keys of the clips being prepared
     this.bad = 0;
     this.recent = []; // recently shown clips (variety)
     this.used = new Set();
     this.spots = new Map(); // scene → start times used (the next clip of that scene comes from elsewhere)
     this.measuring = 0; // clips whose motion is being measured (clip speed follows the music, motion on the beat)
-    this.scanning = false; // a scene preview is being scanned for its speed map (clip speed)
     this.shown = new Set(); // all shown clips (credits)
     // RedGifs: a share of the clips (error diffusion keeps the ratio); what was shown can be saved
     this.rg = S.rgPct > 0 ? new rg.Feed(S, (msg) => this.rgError(msg)) : null;
@@ -2863,7 +2943,10 @@ class Generator {
     this.bi = 0;
     this.lastCut = -99;
     this.cuts = 0;
-    this.events = []; // half beats: stutter, strobe
+    this.events = []; // half beats: stutter, strobe, pictures
+    const picPool = (kind) => ({ kind, ready: [], spent: [], page: 1, seed: Math.floor(Math.random() * 1e8), busy: false, dead: false });
+    // (main = the images of the flash – and of the overlay, unless that has its own; flashUntil/overUntil are song times)
+    this.pics = S.picFlash || S.picOverlay ? { main: picPool("main"), over: S.picOverlay && !S.picOverSame ? picPool("over") : null, flashUntil: -1, overUntil: -1 } : null;
     this.st = { beatT: -9, beatAmt: 0, energy: 0 };
     this.paused = false;
     this.done = false;
@@ -2907,6 +2990,7 @@ class Generator {
           }
           <button class="kb-btn is-icon is-ghost" data-act="reshuffle" title="New clips – the music keeps playing (R)">${icon("shuffle")}</button>
           <button class="kb-btn is-icon is-ghost" data-act="info" title="Which clips are on screen (I)">${icon("info")}</button>
+          <button class="kb-btn is-icon is-ghost" data-act="moments" title="Change the moment a clip is taken from (M)">${icon("edit")}</button>
           <button class="kb-btn is-icon is-ghost" data-act="hidebar" title="Hide this bar (H) – H brings it back">${icon("close")}</button>
           <button class="kb-btn is-icon is-ghost" data-act="full" title="Fullscreen (F)">${icon("expand")}</button>
           <button class="kb-btn is-icon is-ghost" data-act="stop" title="Stop (Esc)">${icon("stop")}</button>
@@ -2946,6 +3030,7 @@ class Generator {
       if (a === "reshuffle") this.reshuffle();
       if (a === "full") this.fullscreen();
       if (a === "info") this.toggleInfo();
+      if (a === "moments") this.openMoments();
       if (a === "hidebar") this.toggleBar();
       if (a === "stop") this.done ? this.close() : this.finish(true);
     });
@@ -2959,6 +3044,7 @@ class Generator {
       else if (e.key === "f" || e.key === "F") this.fullscreen();
       else if ((e.key === "r" || e.key === "R") && !e.repeat && !e.ctrlKey && !e.metaKey && !this.done) this.reshuffle();
       else if (e.key === "i" || e.key === "I") this.toggleInfo();
+      else if ((e.key === "m" || e.key === "M") && !e.ctrlKey && !e.metaKey && !this.done) this.openMoments();
       else if (e.key === "h" || e.key === "H") this.toggleBar();
       else if ((e.key === "d" || e.key === "D") && this.rg) this.saveOnScreen();
       else return;
@@ -2966,7 +3052,7 @@ class Generator {
     };
     document.addEventListener("keydown", this.onKey);
     // The mouse alone (second monitor): clicks in the middle / on the sides, middle button, wheel – each one is a switch in Output
-    const onBar = (e) => e.target.closest(".kb-pmvg-hud, .kb-pmvg-end, .kb-pmvg-info, button, input, a");
+    const onBar = (e) => e.target.closest(".kb-pmvg-hud, .kb-pmvg-end, .kb-pmvg-info, .kb-pmvg-moments, button, input, a");
     el.addEventListener("click", (e) => {
       if (this.done || onBar(e)) return;
       const r = this.stage.getBoundingClientRect();
@@ -3039,6 +3125,88 @@ class Generator {
     saved.hudOff = off;
     store.set("pmvgen", saved);
     if (off) toast("Bar hidden – H shows it again", "ok");
+  }
+
+  // Change the moment: where in its scene a clip starts, by hand (the show pauses while the panel is open). A moment you
+  // like can be pinned – clips of that scene then often start there.
+  openMoments() {
+    if (this.done) return;
+    if (this.momentsEl) return this.closeMoments();
+    const clips = this.videos().filter((m) => m.id != null && !m.rg && m.el && m.el.duration > 0);
+    if (!clips.length) return toast("No clip of a scene on screen yet", "warn");
+    this.momentsPaused = !this.paused;
+    if (!this.paused) this.togglePause();
+    const box = document.createElement("div");
+    box.className = "kb-pmvg-moments";
+    this.stage.appendChild(box);
+    this.momentsEl = box;
+    const steps = [-10, -1, -0.1, 0.1, 1, 10];
+    const paint = () => {
+      box.innerHTML =
+        `<div class="kb-pmvg-mhead"><b>Change the moments</b><button class="kb-btn is-icon is-ghost" data-mclose aria-label="Close">${icon("close")}</button></div>` +
+        `<p class="kb-hint">Move the slider (or use the buttons) to take a clip from another moment of its scene. Pin a moment you like: clips of that scene then often start there.</p>` +
+        clips
+          .map((m, i) => {
+            const dur = m.el.duration;
+            const pins = pinsOf(m.id);
+            const pinned = pins.some((x) => Math.abs(x - m.start) < 0.25);
+            return `<div class="kb-pmvg-mrow" data-i="${i}">
+              <div class="kb-pmvg-mname"><b>${i + 1}</b> ${esc(m.name || m.key)} <small>${fmtAt(m.start)} / ${fmtAt(dur)}</small></div>
+              <input type="range" min="0" max="${Math.max(1, dur - 1).toFixed(1)}" step="0.1" value="${m.start.toFixed(1)}" data-slide aria-label="Moment">
+              <div class="kb-pmvg-mbtn">${steps.map((d) => `<button type="button" class="kb-btn is-ghost" data-step="${d}">${d > 0 ? "+" : "−"}${Math.abs(d)} s</button>`).join("")}
+                <button type="button" class="kb-btn${pinned ? " is-primary" : ""}" data-pin>${pinned ? "Pinned ✓" : "Pin this moment"}</button>
+                ${m.origStart != null && Math.abs(m.origStart - m.start) > 0.05 ? `<button type="button" class="kb-btn is-ghost" data-orig>Back to the picked moment</button>` : ""}</div>
+              ${pins.length ? `<div class="kb-pmvg-pins"><small>Pinned:</small> ${pins.map((x) => `<span class="kb-chip"><button type="button" data-go="${x}">${fmtAt(x)}</button><button type="button" data-unpin="${x}" aria-label="Remove">×</button></span>`).join("")}</div>` : ""}
+            </div>`;
+          })
+          .join("");
+    };
+    const set = (m, x, keepFocus) => {
+      const dur = m.el.duration;
+      const t = Math.max(0, Math.min(dur - 1, Math.round(x * 10) / 10));
+      if (m.origStart == null) m.origStart = m.start;
+      m.start = t;
+      if (!m.endAt || t >= m.endAt - 0.5) m.endAt = dur - 0.4;
+      m.el.currentTime = t;
+      if (!keepFocus) paint();
+      else {
+        const row = box.querySelector(`[data-i="${clips.indexOf(m)}"] .kb-pmvg-mname small`);
+        if (row) row.textContent = `${fmtAt(t)} / ${fmtAt(dur)}`;
+      }
+    };
+    box.addEventListener("input", (e) => {
+      const r = e.target.closest("[data-slide]");
+      if (r) set(clips[Number(r.closest("[data-i]").dataset.i)], Number(r.value), true);
+    });
+    box.addEventListener("change", (e) => e.target.closest("[data-slide]") && paint());
+    box.addEventListener("click", (e) => {
+      if (e.target.closest("[data-mclose]")) return this.closeMoments();
+      const row = e.target.closest("[data-i]");
+      if (!row) return;
+      const m = clips[Number(row.dataset.i)];
+      const b = e.target.closest("button");
+      if (!b) return;
+      if (b.dataset.step != null) set(m, m.start + Number(b.dataset.step));
+      else if (b.dataset.go != null) set(m, Number(b.dataset.go));
+      else if (b.dataset.orig != null) set(m, m.origStart);
+      else if (b.dataset.unpin != null) {
+        setPins(m.id, pinsOf(m.id).filter((x) => x !== Number(b.dataset.unpin)));
+        paint();
+      } else if (b.dataset.pin != null) {
+        const pins = pinsOf(m.id);
+        const near = pins.find((x) => Math.abs(x - m.start) < 0.25);
+        setPins(m.id, near != null ? pins.filter((x) => x !== near) : [...pins, m.start]);
+        paint();
+      }
+    });
+    paint();
+  }
+  closeMoments() {
+    if (!this.momentsEl) return;
+    this.momentsEl.remove();
+    this.momentsEl = null;
+    if (this.momentsPaused && this.paused && !this.done) this.togglePause();
+    this.momentsPaused = false;
   }
 
   // Clip info: what's on screen (name, file, size, state) and what had to be skipped, and why
@@ -3233,12 +3401,13 @@ class Generator {
         const q = k === "marker"
           ? `query($f: FindFilterType, $x: SceneMarkerFilterType) { r: findSceneMarkers(filter: $f, scene_marker_filter: $x) { count scene_markers { id title seconds${Generator.noEnd ? "" : " end_seconds"} primary_tag { id name } tags { id name } scene { id title paths { stream sprite vtt } files { duration width height basename } performers { id } } } } }`
           : k === "scene"
-          ? `query($f: FindFilterType, $x: SceneFilterType, $ids: [ID!]) { r: findScenes(filter: $f, scene_filter: $x, ids: $ids) { count scenes { id title interactive paths { stream sprite vtt funscript preview } files { duration width height basename } scene_markers { id seconds } performers { id } } } }`
+          ? `query($f: FindFilterType, $x: SceneFilterType, $ids: [ID!]) { r: findScenes(filter: $f, scene_filter: $x, ids: $ids) { count scenes { id title interactive paths { stream sprite vtt funscript } files { duration width height basename } scene_markers { id seconds } performers { id } } } }`
           : `query($f: FindFilterType, $x: ImageFilterType, $ids: [ID!]) { r: findImages(filter: $f, image_filter: $x, ids: $ids) { count images { id title paths { image } visual_files { __typename ... on ImageFile { width height basename } } performers { id } } } }`;
         if (spec.idsBy && !spec.idsBy[k].length) return [];
         // Picked ids: Stash ignores page and order when asked by id – shuffle (same seed) and page here
-        const picked = spec.idsBy ? seededShuffle(spec.idsBy[k], P.seed) : null;
-        const ids = picked ? picked.slice((P.page[k] - 1) * 60, P.page[k] * 60) : spec.ids && k === "scene" ? spec.ids : null;
+        const selected = spec.idsBy ? spec.idsBy[k] : spec.ids && k === "scene" ? spec.ids : null;
+        const picked = selected ? seededShuffle(selected, P.seed) : null;
+        const ids = picked ? picked.slice((P.page[k] - 1) * 60, P.page[k] * 60) : null;
         const vars = Object.assign({ f: { per_page: 60, page: P.page[k], sort: "random_" + P.seed }, x: spec.filter(k) }, ids ? { ids } : {});
         let d;
         try {
@@ -3249,7 +3418,12 @@ class Generator {
           Generator.noEnd = true;
           d = await gql(q.replace(" end_seconds", ""), vars);
         }
-        const items = k === "marker" ? d.r.scene_markers : k === "scene" ? d.r.scenes : d.r.images;
+        let items = k === "marker" ? d.r.scene_markers : k === "scene" ? d.r.scenes : d.r.images;
+        if (ids) {
+          // Stash may return explicit IDs in database order; preserve our shuffled page.
+          const order = new Map(ids.map((id, i) => [String(id), i]));
+          items = items.filter((x) => order.has(String(x.id))).sort((a, b) => order.get(String(a.id)) - order.get(String(b.id)));
+        }
         // Reached the end → start over with a new random order
         P.page[k] = P.page[k] * 60 >= (picked ? picked.length : d.r.count) ? 1 : P.page[k] + 1;
         if (k === "marker") {
@@ -3264,7 +3438,7 @@ class Generator {
           .map((x) =>
             k === "scene"
               ? x.paths.stream && { kind: "video", id: x.id, url: x.paths.stream, dur: (x.files[0] || {}).duration || 0, w: (x.files[0] || {}).width || 0, h: (x.files[0] || {}).height || 0, marks: (x.scene_markers || []).map((mk) => mk.seconds), markers: x.scene_markers || [],
-                  sprite: x.paths.sprite, vtt: x.paths.vtt, fs: x.interactive ? x.paths.funscript : null, preview: x.paths.preview, name: x.title || (x.files[0] || {}).basename || "Scene " + x.id, file: (x.files[0] || {}).basename || "" }
+                  sprite: x.paths.sprite, vtt: x.paths.vtt, fs: x.interactive ? x.paths.funscript : null, name: x.title || (x.files[0] || {}).basename || "Scene " + x.id, file: (x.files[0] || {}).basename || "" }
               : x.paths.image && (x.visual_files[0] || {}).__typename === "ImageFile" && { kind: "image", id: x.id, url: x.paths.image, w: x.visual_files[0].width || 0, h: x.visual_files[0].height || 0,
                   name: x.title || x.visual_files[0].basename || "Image " + x.id, file: x.visual_files[0].basename || "" }
           )
@@ -3360,7 +3534,15 @@ class Generator {
             if (sc < low) [low, k] = [sc, n];
           });
         }
-        if (k >= 0) return P.sources[k];
+        if (k >= 0) {
+          const src = P.sources[k];
+          // A newly selected shape consumes its place in the shuffled page too.
+          if (k >= P.srcIdx) {
+            P.sources.splice(k, 1);
+            P.sources.splice(P.srcIdx++, 0, src);
+          }
+          return src;
+        }
       }
       const s = P.sources[P.srcIdx++];
       if (this.badKeys && this.badKeys.has(s.key) && tries < P.sources.length) continue; // failed before
@@ -3494,36 +3676,7 @@ class Generator {
     return Math.min(20, Math.max(1.5, 0.5 + (this.ready.length + 1) * Math.max(0.2, gap)));
   }
 
-  // Clip speed follows the music: the speed maps of the scenes coming up next, one preview at a time
-  // (not the ones whose map is kept from an earlier show)
-  scanAhead() {
-    if (!this.S.paceMatch || this.scanning || this.done) return;
-    // The ones coming up first, then the ones already shown (they come up again – with a small selection soon)
-    const next = this.sp
-      .flatMap((P) => P.sources.slice(P.srcIdx).concat(P.sources.slice(0, P.srcIdx)))
-      .find((x) => x.kind === "video" && x.preview && !x.rg && x.dur > 0 && !scanned.has(x.id));
-    if (!next) return;
-    this.scanning = true;
-    const job = scanPreview(next.preview, next.dur, this.pool).then((pieces) => {
-      scanned.set(next.id, !!pieces);
-      if (!pieces) return;
-      pieces.forEach((x) => noteSpeed(x.speed));
-      // (spots measured while preparing stay – they are more exact than the preview's short pieces)
-      const mine = (speedMaps.get(next.id) || []).filter((p) => p.m);
-      setMap(next.id, [...pieces.filter((x) => !mine.some((p) => Math.abs(p.t - x.t) < 1)), ...mine]);
-      keepMap(next);
-    });
-    scanned.set(next.id, job);
-    job
-      .catch(() => scanned.set(next.id, false))
-      .finally(() => {
-        this.scanning = false;
-        if (!this.done) setTimeout(() => this.scanAhead(), 50);
-      });
-  }
-
   fillPool() {
-    this.scanAhead();
     // Enough supply for a layout change with four new fields
     // (match cuts need a bit more choice)
     // (clip speed follows the music: two more, so calm and fast ones are both at hand when the music turns)
@@ -3624,8 +3777,15 @@ class Generator {
     // stretch the ready clips cover (they are picked by speed, not in turn, so the ready ones should cover what is
     // coming: now as well as a drop in a few seconds). The scene and the spot in it are picked for that
     const goal = this.S.paceMatch ? this.paceAt(this.now() + 1 + Math.random() * this.readyWait()) : null;
-    const s = await this.nextSource(st, want, goal);
-    this.prepKeys.push(s.key); // (variety: not the same clip again while it is being prepared)
+    const pick = this.sourceQueue.then(async () => {
+      if (this.done) throw new Error("Show stopped");
+      const src = await this.nextSource(st, want, goal);
+      if (this.done) throw new Error("Show stopped");
+      this.prepKeys.push(src.key);
+      return src;
+    });
+    this.sourceQueue = pick.then(() => {}, () => {});
+    const s = await pick;
     try {
       return await this.prepareFrom(s, goal);
     } catch (e) {
@@ -3702,8 +3862,13 @@ class Generator {
           .sort((a, b) => a.d - b.d);
       }
       const mapPick = mapCands && mapCands[0];
+      // Pinned moments (Change the moment, key M): most of the time a clip of this scene starts at one of them
+      const pins = s.at == null ? pinsOf(s.id).filter((x) => x > 0 && x < dur - 1.5) : [];
+      const pinned = pins.length > 0 && Math.random() < 0.6;
       if (s.at != null) {
         start = Math.max(0, Math.min(s.at, dur - 1.5)); // a marker clip starts at its marker
+      } else if (pinned) {
+        start = pins[Math.floor(Math.random() * pins.length)];
       } else if (mapPick) {
         start = mapPick.x.t;
         spd = mapPick.x.speed;
@@ -3782,7 +3947,17 @@ class Generator {
       if ((sync || this.S.paceMatch) && v.videoWidth * v.videoHeight <= 2560 * 1440 && start + SECS < dur - 1 && this.measuring < 3) {
         this.measuring++;
         try {
-          let fr = await captureFrames(v, SECS, 2);
+          const capture = async (at) => {
+            let frames = await captureFrames(v, SECS, 2);
+            // At double speed a busy decoder may deliver too few frames for rhythm.
+            // Retry at normal speed only when sampling was insufficient.
+            if (sync && !enoughMotionFrames(frames) && !this.done) {
+              await seek(at);
+              frames = await captureFrames(v, SECS, 1);
+            }
+            return frames;
+          };
+          let fr = await capture(start);
           let ms = this.S.paceMatch ? await actionSpeed(fr, v.videoWidth, v.videoHeight) : null;
           // (a spot picked from the map for its speed doesn't count among the speeds seen: they should tell how fast
           // the library is, not what was picked – else a loud song fills them with fast ones, and fast seems slower)
@@ -3794,7 +3969,7 @@ class Generator {
           if (mapPick && start === mapPick.x.t && mapCands.length > 1 && ms != null && off(ms) > 0.35) {
             const alt = mapCands[1].x.t;
             await seek(alt);
-            const fr2 = await captureFrames(v, SECS, 2);
+            const fr2 = await capture(alt);
             const ms2 = await actionSpeed(fr2, v.videoWidth, v.videoHeight);
             addSpot(s, alt, SECS, ms2);
             if (ms2 != null && off(ms2) < off(ms)) [start, fr, ms] = [alt, fr2, ms2];
@@ -3810,7 +3985,7 @@ class Generator {
             // (the start of a marker clip stays where it is)
             const step = r.half || r.period;
             const turn = r.turn - Math.floor((r.turn - start) / step) * step;
-            if (s.at == null && turn < dur - 1) start = turn;
+            if (s.at == null && !pinned && turn < dur - 1) start = turn;
             tempo = rate;
             pulse = step;
             turnAt = turn;
@@ -3823,7 +3998,7 @@ class Generator {
         await seek(start);
       }
       const m = { kind: "video", el: v, w: v.videoWidth, h: v.videoHeight, id: s.id, key: s.key, perf: s.perf, rg: s.rg, start, name: s.name, file: s.file, url: s.url, tagNames: s.tagNames,
-        motion: mo, heat: heat ? heat(start) : null, tempo, pulse, turnAt, speed: spd };
+        motion: mo, heat: heat ? heat(start) : null, tempo, pulse, turnAt, speed: spd, pinned };
       // Where the clip turns back to its start (see loop()): a marker with an end – the clip stays inside it (the
       // scene would play on into something else) – else just before the scene's end: the video would start over
       // at 0, in its intro (a spot near the end, a clip that stays on for long, played faster on the beat)
@@ -4066,6 +4241,7 @@ class Generator {
 
   async start() {
     this.fillPool();
+    this.topUpPics();
     // Wait until the first clips are ready (max. 20 s)
     const t0 = performance.now();
     while (this.ready.length < 3 && !this.done) {
@@ -4237,6 +4413,9 @@ class Generator {
     this.lastCut = this.bi - 1;
     this.layoutBeat = this.bi;
     this.events = [];
+    // (the times of the last flash/overlay are song times: after a song change they would keep the pictures away
+    // until the new song had reached the old one's time)
+    if (this.pics) this.pics.flashUntil = this.pics.overUntil = -1;
   }
 
   // The song's sound from position `at` (seconds); at its end: the next song, or the end of the show
@@ -4519,6 +4698,7 @@ class Generator {
       const ev = this.events.shift();
       if (ev.type === "stutter") this.stutter(t);
       if (ev.type === "strobe") this.comp.strobe(t);
+      if (ev.type === "pic") this.picFire(ev, t);
     }
     // Draw when a clip on screen has a new picture (every clip frame shows up, evenly – also on 144/240 Hz
     // screens, where a fixed ~60 per second skipped and bunched clip frames), at most every 7 ms;
@@ -4735,6 +4915,118 @@ class Generator {
       this.events.sort((a, b) => a.t - b.t);
     }
     if (S.fx.strobe && e > 0.85) comp.strobe(t);
+    if (this.pics && !this.revealing) this.picBeat(k, e, bar, len);
+  }
+
+  // ---------- Pictures: image flash and image overlay ----------
+
+  // Fills the supply with pictures of the library (one page of 24 at a time, shrunk to 1600 px so that they stay light)
+  topUpPics(pool) {
+    const P = this.pics;
+    if (!P) return;
+    (pool ? [pool] : [P.main, P.over]).forEach((Q) => Q && this.fillPics(Q));
+  }
+  async fillPics(P) {
+    if (!P || P.busy || P.dead || this.done) return;
+    P.busy = true;
+    try {
+      const S = this.S;
+      // which images: the overlay's own, the clips' (same), or the ones picked here
+      const who = P.kind === "over"
+        ? { tags: S.picOverTags, xtags: S.picOverXtags, tagMode: "any", perfs: S.picOverPerfs, perfMode: "any" }
+        : S.picSame
+        ? { tags: S.tags, xtags: S.xtags, tagMode: S.tagMode, perfs: S.perfs, perfMode: S.perfMode }
+        : { tags: S.picTags, xtags: S.picXtags, tagMode: "any", perfs: S.picPerfs, perfMode: "any" };
+      const shape = S.picShapeSame ? S.shape : S.picShape;
+      const f = buildFilter("image", Object.assign({}, S, who, { mainTags: [], fav: false, minRating: "0", maxRes: "any", shape: shape === "portrait" || shape === "landscape" ? shape : "all", folders: [], xfolders: [] }), null);
+      const q = `query($f: FindFilterType, $x: ImageFilterType) { r: findImages(filter: $f, image_filter: $x) { count images { id paths { image } visual_files { __typename ... on ImageFile { width height } } } } }`;
+      const d = await gql(q, { f: { per_page: 24, page: P.page, sort: "random_" + P.seed }, x: f });
+      if (P.page * 24 >= d.r.count) {
+        P.page = 1; // the end: start over in a new order
+        P.seed = Math.floor(Math.random() * 1e8);
+      } else P.page++;
+      const have = new Set([...P.ready, ...P.spent].map((p) => p.id));
+      const list = d.r.images.filter((x) => x.paths.image && (x.visual_files[0] || {}).__typename === "ImageFile" && !have.has(x.id));
+      if (!list.length && !P.ready.length && !P.spent.length && !d.r.count) {
+        P.dead = true;
+        toast("No images found for the pictures – loosen their filters", "error");
+      }
+      await Promise.all(
+        list.map(async (x) => {
+          try {
+            const vf = x.visual_files[0];
+            const w = vf.width || 0;
+            const h = vf.height || 0;
+            const k = w && h ? Math.min(1, 1600 / Math.max(w, h)) : 1;
+            const blob = await withTimeout(fetch(x.paths.image, { credentials: "same-origin" }).then((r) => (r.ok ? r.blob() : Promise.reject(new Error("HTTP " + r.status)))), 15000);
+            const el = await createImageBitmap(blob, k < 1 ? { resizeWidth: Math.round(w * k), resizeHeight: Math.round(h * k), resizeQuality: "medium" } : undefined);
+            if (P.dead) return el.close();
+            P.ready.push({ id: x.id, el, w: el.width, h: el.height });
+          } catch (e) {
+            console.warn("[PMV Generator] picture", e);
+          }
+        })
+      );
+    } catch (e) {
+      console.warn("[PMV Generator] pictures", e);
+    } finally {
+      P.busy = false;
+    }
+  }
+
+  // A picture to show: a new one when there is one, else one that was shown before
+  takePic(kind) {
+    const Q = this.pics;
+    if (!Q) return null;
+    const P = kind === "over" && Q.over ? Q.over : Q.main;
+    if (P.dead) return null;
+    if (P.ready.length < 10) this.topUpPics(P);
+    if (!P.ready.length) return P.spent.length ? P.spent[Math.floor(Math.random() * P.spent.length)] : null;
+    const pic = P.ready.splice(Math.floor(Math.random() * P.ready.length), 1)[0];
+    P.spent.push(pic);
+    while (P.spent.length > 24) P.spent.shift(); // (dropped ones are left to the garbage collector – one may still be on screen)
+    return pic;
+  }
+
+  // On every beat: does a flash or an overlay start here?
+  picBeat(k, e, bar, len) {
+    const S = this.S;
+    const P = this.pics;
+    const beats = this.song.beats;
+    const t0 = beats[k];
+    // "More in loud parts": from the calm values (the sliders) towards the loud ones, as the song gets louder
+    const loud = S.picFlashLoud ? Math.max(0, Math.min(1, (e - 0.25) / 0.5)) : 0;
+    const toward = (calm, top) => (+calm || 0) + ((+top || 0) - (+calm || 0)) * loud;
+    if (S.picFlash && t0 >= P.flashUntil && Math.random() * 100 < toward(S.picFlashPct, Math.max(+S.picFlashPct || 0, +S.picFlashPctMax || 0))) {
+      const lo = Math.max(1, Math.round(+S.picRateMin || 1));
+      const hi = Math.max(lo, Math.round(+S.picRateMax || 4));
+      const rate = S.picFlashRate === "auto" ? (e > 0.72 ? hi : e > 0.4 ? Math.round(Math.sqrt(lo * hi)) : lo) : Math.max(1, Number(S.picFlashRate) || 1);
+      const step = len / rate;
+      const burst = S.picFlashMode === "burst" || (S.picFlashMode !== "single" && Math.random() < 0.5);
+      const burstLen = toward(S.picFlashLen || 2, Math.max(+S.picFlashLen || 2, +S.picFlashLenMax || 0));
+      const n = burst ? Math.max(1, Math.round(burstLen * rate)) : 1;
+      for (let i = 0; i < n; i++) this.events.push({ t: t0 + i * step, type: "pic", kind: "flash", dur: step * 0.96 });
+      P.flashUntil = t0 + n * step;
+      this.events.sort((a, b) => a.t - b.t);
+    }
+    // The overlay starts on the first beat of a bar (every beat if there are no bars); it doesn't start while another is on
+    if (S.picOverlay && (this.bars ? bar : k % 4 === 0) && t0 >= P.overUntil && Math.random() * 100 < (+S.picOverlayPct || 0)) {
+      const n = Math.max(1, Math.round(+S.picOverlayLen || 4));
+      const dur = (beats[k + n] != null ? beats[k + n] : t0 + n * len) - t0;
+      P.overUntil = t0 + dur;
+      this.events.push({ t: t0, type: "pic", kind: "over", dur });
+      this.events.sort((a, b) => a.t - b.t);
+    }
+  }
+
+  // The moment of a picture: take one and hand it to the picture on the screen
+  picFire(ev, t) {
+    const rest = ev.t + ev.dur - this.pos(); // (a frame that came late: what is over by now isn't shown)
+    if (rest <= 0.01) return;
+    const pic = this.takePic(ev.kind);
+    if (!pic) return;
+    if (ev.kind === "flash") this.comp.picFlash(pic, t, t + rest);
+    else this.comp.picOver(pic, t, t + rest, Math.max(0.1, Math.min(0.9, (+this.S.picOverlayAmt || 35) / 100)));
   }
 
   // Speed ramps: playback rate of all running clips; a burst (hold) lasts briefly
@@ -4897,6 +5189,7 @@ class Generator {
 
   stopEverything() {
     this.done = true;
+    this.closeMoments();
     if (this.fsHandy) {
       this.fsHandy.stop();
       this.fsHandy = null;
@@ -4916,6 +5209,15 @@ class Generator {
     this.groups = [];
     this.ready.forEach((m) => this.release(m));
     this.ready = [];
+    if (this.pics) {
+      [this.pics.main, this.pics.over].forEach((Q) => {
+        if (!Q) return;
+        Q.dead = true;
+        [...Q.ready, ...Q.spent].forEach((p) => p.el.close && p.el.close());
+        Q.ready = [];
+        Q.spent = [];
+      });
+    }
   }
   async finish(early) {
     if (this.done) return;
