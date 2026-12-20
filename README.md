@@ -65,4 +65,6 @@ Manual install: copy a folder from `plugins/` into your Stash plugins folder and
 
 ## License
 
-[MIT](LICENSE)
+The [upstream plugins](https://github.com/anonym88312/stash-pmv-plugins) remain under the [MIT License](LICENSE).
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE-MITNC) applies only to original contributions by PepegaSan in this fork, including changes to `pepega-stashui` and `pepega-pmvGenerator`. Third-party material retains its original terms.
